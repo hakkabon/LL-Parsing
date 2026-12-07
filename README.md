@@ -710,3 +710,9 @@ targets: [
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.  
+
+## Generated-parser state reuse
+
+`LLParseSession` reuses clean completed rules inside the predictive parser. See
+[Native parse sessions](Docs/NativeParseSessions.md) for safety rules, work metrics
+and recovery fallback behavior. The existing stateless API is unchanged.

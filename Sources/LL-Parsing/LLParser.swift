@@ -243,6 +243,12 @@ public class LLParser: DeterministicParser {
     }
 
     public func parseWithRecovery<S: TokenStream>(stream: S, boundaries: [LLRecoveryBoundary]) -> LLParseResult {
+        parseWithRecovery(stream: stream, boundaries: boundaries, reuse: nil)
+    }
+
+    internal func parseWithRecovery<S: TokenStream>(stream: S, boundaries: [LLRecoveryBoundary],
+                                                   reuse: LLNativeReuse?) -> LLParseResult {
+        var completionStarts: [Int] = []
         var diagnostics: [ParseDiagnostic] = []
         var recoveryEdits: [RecoveryEdit] = []
         var cursor = StreamCursor(stream: stream)
@@ -269,6 +275,12 @@ public class LLParser: DeterministicParser {
                 }
         }
         let boundaryIndex = LLRecoveryBoundaryIndex(stream: stream, boundaries: boundaries)
+        // Boundary recovery depends on enclosing scopes. Do not skip a rule
+        // when unmatched delimiters could force it to finish differently.
+        if boundaryIndex.unmatchedOpenings.contains(where: { !$0.isEmpty }) || !boundaryIndex.discardedClosings.isEmpty {
+            reuse?.enabled = false
+            reuse?.metrics.recoveryFallback = true
+        }
         var boundaryFrames: [(depth: Int, rule: Int, opening: Int, unmatched: Bool)] = []
         var forcedBoundaryDepth: Int?
 
@@ -359,7 +371,11 @@ public class LLParser: DeterministicParser {
                     children = Array(resultStack[range])
                     resultStack.removeSubrange(range)
                 }
-                resultStack.append(.node(nonTerminal, children: children))
+                let completed = ParseTree.node(nonTerminal, children: children)
+                resultStack.append(completed)
+                if reuse != nil, let start = completionStarts.popLast() {
+                    reuse?.record(nonTerminal, start: start, end: cursor.position, tree: completed)
+                }
                 if contextStack.last == nonTerminal {
                     leaveContext()
                 }
@@ -473,6 +489,11 @@ public class LLParser: DeterministicParser {
                 }
 
                 if case .nonTerminal(let nt) = predictedSymbol {
+                    if let (tree, end) = reuse?.reuse(nt, at: cursor.position) {
+                        resultStack.append(tree)
+                        cursor.advance(to: end)
+                        continue
+                    }
                     contextStack.append(nt)
 
                     let production: Production?
@@ -504,6 +525,7 @@ public class LLParser: DeterministicParser {
                                 break
                             }
                         }
+                        if reuse != nil { completionStarts.append(cursor.position) }
                         parseStack.push(.reduce(parent: nt, childCount: validSymbols.count))
                         for symbol in validSymbols.reversed() {
                             parseStack.push(.symbol(symbol))
@@ -592,6 +614,7 @@ public class LLParser: DeterministicParser {
         let status: ParseStatus = rejected || finalTree == nil
             ? .rejected
             : (diagnostics.isEmpty ? .accepted : .recovered)
+        if status == .accepted { reuse?.finish() }
         return LLParseResult(
             status: status,
             tree: tree,
@@ -722,6 +745,10 @@ private struct StreamCursor<S: TokenStream> {
         }
         if case .meta(.eof) = result.terminal { return (.meta(.eof), nil) }
         return result
+    }
+
+    mutating func advance(to target: Int) {
+        position = min(target, stream.count)
     }
 
     mutating func advance() {

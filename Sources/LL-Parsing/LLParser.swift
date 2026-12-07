@@ -193,7 +193,12 @@ public class LLParser: DeterministicParser {
     /// - Returns: An immutable result containing status, best-effort tree,
     ///   diagnostics, and the concrete recovery edits that were applied.
     public func parseWithRecovery(_ source: String) -> LLParseResult {
-        parseWithRecovery(stream: TokenizerStream(source: source, symbols: Set(symbols), keywords: Set(keywords)))
+        parseWithRecovery(source, boundaries: [])
+    }
+
+    public func parseWithRecovery(_ source: String, boundaries: [LLRecoveryBoundary]) -> LLParseResult {
+        parseWithRecovery(stream: TokenizerStream(source: source, symbols: Set(symbols), keywords: Set(keywords)),
+                          boundaries: boundaries)
     }
 
     /// Interprets any `TokenStream` the same way `parse(stream:)` does,
@@ -222,6 +227,11 @@ public class LLParser: DeterministicParser {
     ///   resumes with whatever follows it. Never finding a synchronizing
     ///   token before end-of-input is the one case recovery gives up on.
     ///
+    /// Supply `boundaries` to finish unmatched delimited scopes before
+    /// language-selected synchronization tokens. This opt-in policy also allows
+    /// deleting unmatched closing delimiters without abandoning the enclosing
+    /// list. The default retains the existing FIRST/FOLLOW recovery behavior.
+    ///
     /// Recovery-synthesized subtrees (an assumed-missing terminal, or a
     /// non-terminal that was abandoned via FOLLOW resynchronization) are
     /// represented as `.empty` in the returned tree, rather than as a
@@ -229,6 +239,10 @@ public class LLParser: DeterministicParser {
     /// epsilon derivation, so the two stay visually and structurally
     /// distinguishable when inspecting a recovered tree.
     public func parseWithRecovery<S: TokenStream>(stream: S) -> LLParseResult {
+        parseWithRecovery(stream: stream, boundaries: [])
+    }
+
+    public func parseWithRecovery<S: TokenStream>(stream: S, boundaries: [LLRecoveryBoundary]) -> LLParseResult {
         var diagnostics: [ParseDiagnostic] = []
         var recoveryEdits: [RecoveryEdit] = []
         var cursor = StreamCursor(stream: stream)
@@ -242,6 +256,36 @@ public class LLParser: DeterministicParser {
         // `.reduce` marker firing normally, or, on the FOLLOW-resync path
         // below, immediately, since no `.reduce` will ever fire for it.
         var contextStack: [NonTerminal] = []
+
+        // Ignore configuration that does not describe an actual enclosing
+        // production. No language-specific terminals enter the shared parser.
+        let boundaries = boundaries.filter { boundary in
+            boundary.opening != .meta(.eof) && boundary.closing != .meta(.eof)
+                && (groupedProductions[boundary.scope] ?? []).contains { production in
+                    let symbols = production.rule.filter { $0 != eps }
+                    guard symbols.count >= 2, case .terminal(let first) = symbols.first,
+                          case .terminal(let last) = symbols.last else { return false }
+                    return first.matches(boundary.opening) && last.matches(boundary.closing)
+                }
+        }
+        let boundaryIndex = LLRecoveryBoundaryIndex(stream: stream, boundaries: boundaries)
+        var boundaryFrames: [(depth: Int, rule: Int, opening: Int, unmatched: Bool)] = []
+        var forcedBoundaryDepth: Int?
+
+        func synchronizedDepth(at terminal: Terminal, position: Int) -> Int? {
+            guard let frame = boundaryFrames.last, frame.unmatched, position > frame.opening else { return nil }
+            let isBoundary = boundaries[frame.rule].synchronization.contains { $0.matches(terminal) }
+            let closesAncestor = boundaryFrames.dropLast().contains {
+                boundaryIndex.pairedClosings[$0.rule][position] == $0.opening
+            }
+            return isBoundary || closesAncestor ? frame.depth : nil
+        }
+
+        func leaveContext() {
+            contextStack.removeLast()
+            while let frame = boundaryFrames.last, frame.depth >= contextStack.count { boundaryFrames.removeLast() }
+            if let depth = forcedBoundaryDepth, depth >= contextStack.count { forcedBoundaryDepth = nil }
+        }
 
         parseStack.push(.symbol(eof))
         parseStack.push(.symbol(.nonTerminal(grammar.start)))
@@ -271,6 +315,41 @@ public class LLParser: DeterministicParser {
                 rejected = true
                 break parseLoop
             }
+            if !boundaries.isEmpty, case .symbol = predictedItem, let lookahead = try? cursor.peek() {
+                if boundaryIndex.discardedClosings.contains(cursor.position) {
+                    diagnostics.append(SyntaxError(reason: .extraToken,
+                        message: "Unexpected unmatched closing \(lookahead.terminal). Skipping it.",
+                        range: lookahead.range, context: contextStack, found: lookahead.terminal, source: stream.source))
+                    recoveryEdits.append(.delete(terminal: lookahead.terminal, atToken: cursor.position))
+                    cursor.advance()
+                    parseStack.push(predictedItem)
+                    continue
+                }
+                if forcedBoundaryDepth == nil {
+                    forcedBoundaryDepth = synchronizedDepth(at: lookahead.terminal, position: cursor.position)
+                }
+                if forcedBoundaryDepth != nil, case .symbol(let symbol) = predictedItem {
+                    // Finish already-started reductions normally, but abandon
+                    // unexpanded child predictions as explicit empty nodes.
+                    // Required remaining terminals become concrete insertions.
+                    // In particular, never delete/consume the boundary token.
+                    if case .metaSymbol = symbol {
+                        // Let the ordinary invariant check reject illegal
+                        // meta symbols; policy must not hide grammar defects.
+                    } else {
+                        if case .terminal(let terminal) = symbol {
+                            let point = lookahead.range.map { $0.lowerBound..<$0.lowerBound }
+                            diagnostics.append(SyntaxError(reason: .missingToken,
+                                message: "Missing \(terminal) before synchronization boundary \(lookahead.terminal).",
+                                range: point, context: contextStack, expected: [terminal],
+                                found: lookahead.terminal, source: stream.source))
+                            recoveryEdits.append(.insert(terminal: terminal, atToken: cursor.position))
+                        }
+                        resultStack.append(.empty)
+                        continue
+                    }
+                }
+            }
             switch predictedItem {
 
             case .reduce(let nonTerminal, let childCount):
@@ -282,7 +361,7 @@ public class LLParser: DeterministicParser {
                 }
                 resultStack.append(.node(nonTerminal, children: children))
                 if contextStack.last == nonTerminal {
-                    contextStack.removeLast()
+                    leaveContext()
                 }
 
             case .symbol(let predictedSymbol):
@@ -408,12 +487,23 @@ public class LLParser: DeterministicParser {
                             source: stream.source))
                         cursor.advance()
                         parseStack.push(.symbol(predictedSymbol))
-                        contextStack.removeLast()
+                        leaveContext()
                         continue
                     }
 
                     if let production {
                         let validSymbols = production.rule.filter { $0 != eps }
+                        for (index, boundary) in boundaries.enumerated() where boundary.scope == nt {
+                            if case .terminal(let opening) = validSymbols.first,
+                               case .terminal(let closing) = validSymbols.last,
+                               opening.matches(boundary.opening), closing.matches(boundary.closing) {
+                                // Matched child frames shield valid multiline content
+                                // from recovery in an unmatched enclosing scope.
+                                boundaryFrames.append((contextStack.count - 1, index, cursor.position,
+                                    boundaryIndex.unmatchedOpenings[index].contains(cursor.position)))
+                                break
+                            }
+                        }
                         parseStack.push(.reduce(parent: nt, childCount: validSymbols.count))
                         for symbol in validSymbols.reversed() {
                             parseStack.push(.symbol(symbol))
@@ -442,6 +532,13 @@ public class LLParser: DeterministicParser {
                         let resyncStart = cursor.position
                         var skipped: [Terminal] = []
                         while lookahead.terminal != .meta(.eof) {
+                            // A panic scan must not step over a language-owned
+                            // boundary merely because FIRST/FOLLOW omit it.
+                            if synchronizedDepth(at: lookahead.terminal, position: cursor.position) != nil
+                                || boundaryIndex.discardedClosings.contains(cursor.position) {
+                                resynced = true
+                                break
+                            }
                             if lookaheadMatchesFirst(of: nt, lookahead: lookahead.terminal) {
                                 resynced = true
                                 break
@@ -453,14 +550,18 @@ public class LLParser: DeterministicParser {
                             cursor.advance()
                             lookahead = (try? cursor.peek()) ?? (.meta(.eof), nil)
                         }
+                        if synchronizedDepth(at: lookahead.terminal, position: cursor.position) != nil {
+                            resynced = true
+                        }
                         if !skipped.isEmpty {
                             recoveryEdits.append(.skip(terminals: skipped, fromToken: resyncStart))
                         }
 
                         if resynced {
-                            // Lookahead is now in FIRST(nt): retry.
+                            // FIRST or a protected boundary: retry. Boundary
+                            // unwinding runs before the next prediction.
                             parseStack.push(.symbol(predictedSymbol))
-                            contextStack.removeLast()
+                            leaveContext()
                             continue
                         } else if lookaheadMatchesFollow(of: nt, lookahead: lookahead.terminal) {
                             // Lookahead is in FOLLOW(nt) (possibly because
@@ -469,7 +570,7 @@ public class LLParser: DeterministicParser {
                             // nothing and resume with its parent's
                             // remaining symbols.
                             resultStack.append(.empty)
-                            contextStack.removeLast()
+                            leaveContext()
                         } else {
                             // Ran out of input without ever finding a
                             // synchronizing token: unrecoverable.

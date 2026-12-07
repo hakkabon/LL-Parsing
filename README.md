@@ -423,6 +423,44 @@ A `.empty` placeholder is used for both of the above, deliberately distinct from
 
 Diagnostics and concrete insert/delete/skip edits belong to the returned `LLParseResult`. The parser keeps no mutable per-parse diagnostic state, so results from separate calls remain independent.
 
+### Opt-in delimited-scope boundaries
+
+`parseWithRecovery(stream:boundaries:)` and `parseWithRecovery(_:boundaries:)`
+accept language-supplied `LLRecoveryBoundary` values. Existing overloads preserve
+the default FIRST/FOLLOW recovery behavior.
+
+```swift
+let boundaries = [LLRecoveryBoundary(
+    scope: NonTerminal(name: "group"),
+    opening: Terminal(string: "OPEN"),
+    closing: Terminal(string: "CLOSE"),
+    synchronization: [Terminal(string: "BREAK"), .meta(.eof)],
+    discardUnmatchedClosing: true)]
+let result = parser.parseWithRecovery(stream: tokenStream, boundaries: boundaries)
+```
+
+The selected production must start with the opening terminal and end with its
+closer. Unknown scopes or incompatible productions are inert. The token stream
+must expose structural delimiters separately and keep strings/comments opaque.
+The parser indexes delimiter pairs before parsing. Only unmatched active scopes
+can unwind at a configured boundary or a real enclosing paired closer. Matched
+children shield valid multiline content. Unexpanded child predictions become
+`.empty`; pending terminals produce ordered insertion repairs at the boundary.
+The boundary remains unconsumed for the enclosing grammar rule. This is a
+best-effort recovered tree, not a guarantee that every incomplete mandatory
+child can be synthesized as valid source.
+
+Panic-mode scans stop at protected boundaries too, even when FIRST/FOLLOW do
+not contain them. Opting into `discardUnmatchedClosing` deletes a stray closer
+and retries the same prediction instead of abandoning the surrounding list.
+Nested insertions keep their original token coordinates and inner-to-outer
+order. Diagnostics and edits use the existing shared parser contracts.
+
+Pair indexing and parsing are full passes; this API does not claim parser-state
+reuse. Callers caching recovered results must include boundary policy in their
+cache identity (`LLRecoveryBoundary` is Hashable). The LaTeX grammar experiment
+is the first consumer; there are no LaTeX token names in LL-Parsing.
+
 ### Using it
 
 ```swift

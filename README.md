@@ -767,3 +767,32 @@ panic recovery can still abandon a required nonterminal and label a partial tree
 is immutable per parser, so `LLParseSession`'s existing parser-identity check
 covers it without a second cache configuration contract. EOF completion does not
 claim incremental reuse for recovery-generated syntax.
+
+### One fixed-token insertion across nullable expression tails
+
+`LLParser(grammar:continuationInsertionTerminals:)` opts in to bounded
+continuation recovery. Supply the language's finite literal token spellings (or
+normalized lexical names), excluding identifier and number classes. The default
+empty vocabulary preserves existing behavior; this policy is independent of
+`eofCompletionTerminals`.
+
+When prediction fails at a unique nullable tail, the parser considers permitted
+fixed FOLLOW tokens. It accepts a candidate only when the actual pending grammar
+uniquely predicts that candidate followed by two real input tokens. Prediction
+is bounded by `max(32, 2 * productionCount)` per candidate. Two successful
+spellings mean ambiguity and cause abstention; this is not a general edit search.
+Regexes, ranges and lists cannot supply insertion spellings, and a virtual token
+must reach its exact fixed terminal slot rather than merely match a pattern.
+
+The proven token temporarily guides nullable and recursive-list prediction. The
+actual source cursor stays fixed until the matching grammar terminal records one
+insertion. Source text is never rewritten. Further memo hits are disabled for
+that recovery parse because source-token entries do not encode virtual input;
+existing session rules prevent retaining recovery-dependent completions. An
+active boundary policy takes priority: this new path abstains when boundary
+rules are configured. Strict parsing and default recovery remain unchanged.
+
+`SingleContinuationInsertionTests` checks alternate language spellings, ambiguous
+operators, missing operands, lexical failures, pattern terminals, boundary
+priority and warm/fresh source-coordinate parity. Continue to replay and strictly
+validate repairs before treating them as complete programs.

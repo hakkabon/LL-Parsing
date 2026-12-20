@@ -43,6 +43,9 @@ public class LLParser: DeterministicParser {
     /// never token classes such as identifiers/numbers. Empty preserves legacy
     /// recovery. Parser identity also keeps this immutable policy cache-local.
     private let eofCompletionTerminals: Set<Terminal>
+    /// Finite grammar spellings authorized for a bounded, single insertion
+    /// before two real input tokens. Separate from the EOF-only policy.
+    private let continuationInsertionTerminals: Set<Terminal>
     var (first, follow): ([Symbol : Set<Symbol>], [NonTerminal : Set<Symbol>])
     var groupedProductions: [NonTerminal: [Production]]
     let eps: Symbol // epsilon symbol
@@ -54,8 +57,12 @@ public class LLParser: DeterministicParser {
     /// Opt in to nullable EOF completion with the language's finite-token
     /// vocabulary. Once enabled, EOF insertions outside it are rejected.
     /// Only exact, nonempty `.string` entries authorize insertion, never patterns.
+    /// `continuationInsertionTerminals` separately opts into one fixed-token
+    /// insertion across nullable tails, proved against two actual input tokens.
     /// Strict parsing is unaffected; callers must still validate repair replay.
-    public init(grammar: Grammar, eofCompletionTerminals: Set<Terminal> = []) {
+    public init(grammar: Grammar, eofCompletionTerminals: Set<Terminal> = [],
+                continuationInsertionTerminals: Set<Terminal> = []) {
+        self.continuationInsertionTerminals = continuationInsertionTerminals
         self.eofCompletionTerminals = eofCompletionTerminals
         self.grammar = grammar
         (first,follow) = grammar.firstAndFollow()
@@ -261,6 +268,7 @@ public class LLParser: DeterministicParser {
         var diagnostics: [ParseDiagnostic] = []
         var recoveryEdits: [RecoveryEdit] = []
         var cursor = StreamCursor(stream: stream)
+        var plannedInsertion: (terminal: Terminal, position: Int)?
         var parseStack = Stack<StackItem>()
         var resultStack = [ParseTree]()
 
@@ -333,6 +341,16 @@ public class LLParser: DeterministicParser {
                     range: nil,
                     context: contextStack,
                     source: stream.source))
+                rejected = true
+                break parseLoop
+            }
+            // A proven insertion is virtual lookahead until its terminal is
+            // reached. No authored token may be consumed on the way there.
+            if let planned = plannedInsertion, case .symbol(.terminal(let terminal)) = predictedItem,
+               terminal != planned.terminal || cursor.position != planned.position {
+                diagnostics.append(SyntaxError(reason: .internalError,
+                    message: "Recovery continuation did not reach its proven insertion point.",
+                    range: nil, context: contextStack, expected: [planned.terminal], source: stream.source))
                 rejected = true
                 break parseLoop
             }
@@ -474,7 +492,18 @@ public class LLParser: DeterministicParser {
                         continue
                     }
 
-                    if terminal.matches(peeked.terminal) {
+                    if let planned = plannedInsertion {
+                        // Commit the one edit only after the grammar reaches its
+                        // predicted slot. Its position remains the original LL
+                        // cursor coordinate; source and token identity stay intact.
+                        diagnostics.append(SyntaxError(reason: .missingToken,
+                            message: "Expected \(terminal), but found \(peeked.terminal). Assuming \(terminal) was missing.",
+                            range: peeked.range, context: contextStack, expected: [terminal],
+                            found: peeked.terminal, source: stream.source))
+                        recoveryEdits.append(.insert(terminal: terminal, atToken: planned.position))
+                        resultStack.append(.empty)
+                        plannedInsertion = nil
+                    } else if terminal.matches(peeked.terminal) {
                         resultStack.append(peeked.range.map(ParseTree.leaf) ?? .empty)
                         cursor.advance()
                     } else if terminal.matches(cursor.peek(ahead: 1).terminal) {
@@ -519,7 +548,11 @@ public class LLParser: DeterministicParser {
 
                     var production: Production?
                     do {
-                        production = try predict(A: nt, cursor: cursor)
+                        if let planned = plannedInsertion {
+                            production = predict(A: nt, lookahead: planned.terminal, requireUnique: true)
+                        } else {
+                            production = try predict(A: nt, cursor: cursor)
+                        }
                     } catch {
                         diagnostics.append(SyntaxError(
                             reason: .invalidToken,
@@ -533,6 +566,13 @@ public class LLParser: DeterministicParser {
                         continue
                     }
 
+                    if plannedInsertion != nil, production == nil {
+                        diagnostics.append(SyntaxError(reason: .internalError,
+                            message: "Recovery continuation could not predict its proven nullable path.",
+                            range: nil, context: contextStack, source: stream.source))
+                        rejected = true
+                        break parseLoop
+                    }
                     if production == nil, cursor.position >= stream.count {
                         production = nullableEOFProduction(for: nt, pending: parseStack)
                     }
@@ -544,6 +584,17 @@ public class LLParser: DeterministicParser {
                         if let next {
                             production = nullableContinuationProduction(for: nt, pending: parseStack,
                                 lookahead: lookahead.terminal, next: next)
+                            if production == nil, boundaries.isEmpty,
+                               let insertion = continuationInsertion(for: nt, pending: parseStack,
+                                   lookahead: lookahead.terminal, next: next) {
+                                production = insertion.production
+                                plannedInsertion = (insertion.terminal, cursor.position)
+                                // Source-token memos do not encode virtual input.
+                                // Recovery revisions are already excluded from
+                                // future session caches; disable further hits now.
+                                reuse?.enabled = false
+                                reuse?.metrics.recoveryFallback = true
+                            }
                         }
                     }
 
@@ -732,30 +783,56 @@ public class LLParser: DeterministicParser {
             break
         }
         guard separator != nil else { return nil }
-        // Prove a short grammar prefix, not just membership in FIRST. An
-        // identifier might begin either an assignment or another list element;
-        // requiring the next token to fit avoids inventing a separator for a
-        // missing comma. This is bounded prediction with no repairs or search.
-        let input = [lookahead, next]
+        return predictsPrefix([lookahead, next], pending: pending) ? nullable : nil
+    }
+
+    /// Consider only one finite FOLLOW token, never an identifier/number or an
+    /// arbitrary edit search. Simulate that token and two real input tokens over
+    /// the actual stack, including nullable expression tails and list rules.
+    /// More than one successful spelling is ambiguous: do not choose by order.
+    private func continuationInsertion(for rule: NonTerminal, pending: Stack<StackItem>,
+        lookahead: Terminal, next: Terminal) -> (terminal: Terminal, production: Production)? {
+        guard !continuationInsertionTerminals.isEmpty, lookahead != .meta(.eof),
+              let nullable = uniqueNullableProduction(for: rule) else { return nil }
+        var proof = pending
+        for child in nullable.rule.reversed() where child != eps { proof.push(.symbol(child)) }
+        var result: (terminal: Terminal, production: Production)?
+        for candidate in follow[rule] ?? [] {
+            guard case .terminal(let terminal) = candidate, case .string(let spelling) = terminal,
+                  !spelling.isEmpty, continuationInsertionTerminals.contains(terminal),
+                  !terminal.matches(lookahead), !terminal.matches(next),
+                  let selected = predict(A: rule, lookahead: terminal, requireUnique: true),
+                  grammar.first(of: selected.rule, using: first).contains(eps),
+                  predictsPrefix([terminal, lookahead, next], pending: proof, exactFirst: true) else { continue }
+            guard result == nil else { return nil }
+            result = (terminal, nullable)
+        }
+        return result
+    }
+
+    /// Bounded predictive execution only; never repairs, mutates the live parser
+    /// or hides a lexical error as EOF. The caller supplies validated lookahead.
+    private func predictsPrefix(_ input: [Terminal], pending: Stack<StackItem>, exactFirst: Bool = false) -> Bool {
+        var pending = pending
         var consumed = 0
-        let limit = max(32, grammar.productions.count * 2)
-        for _ in 0..<limit {
-            guard let item = pending.pop() else { return nil }
+        for _ in 0..<max(32, grammar.productions.count * 2) {
+            guard let item = pending.pop() else { return false }
             guard case .symbol(let symbol) = item else { continue }
             switch symbol {
             case .terminal(let terminal):
-                guard terminal.matches(input[consumed]) else { return nil }
+                guard terminal.matches(input[consumed]) else { return false }
+                // A virtual insertion must reach that exact grammar slot, not
+                // merely a regex/class that happens to accept its spelling.
+                guard !exactFirst || consumed > 0 || terminal == input[consumed] else { return false }
                 consumed += 1
-                if consumed == input.count { return nullable }
+                if consumed == input.count { return true }
             case .nonTerminal(let rule):
-                guard let production = predict(A: rule, lookahead: input[consumed], requireUnique: true) else { return nil }
-                for child in production.rule.reversed() where child != eps {
-                    pending.push(.symbol(child))
-                }
-            case .metaSymbol: return nil
+                guard let production = predict(A: rule, lookahead: input[consumed], requireUnique: true) else { return false }
+                for child in production.rule.reversed() where child != eps { pending.push(.symbol(child)) }
+            case .metaSymbol: return false
             }
         }
-        return nil
+        return false
     }
 
     /// Returns `true` if `lookahead` matches some non-epsilon terminal in

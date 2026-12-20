@@ -43,8 +43,9 @@ public class LLParser: DeterministicParser {
     /// never token classes such as identifiers/numbers. Empty preserves legacy
     /// recovery. Parser identity also keeps this immutable policy cache-local.
     private let eofCompletionTerminals: Set<Terminal>
-    /// Finite grammar spellings authorized for a bounded, single insertion
-    /// before two real input tokens. Separate from the EOF-only policy.
+    /// Finite grammar spellings for bounded continuation proof: single-token
+    /// insertions or an authored marker after one required leading hole.
+    /// Separate from the EOF-only policy.
     private let continuationInsertionTerminals: Set<Terminal>
     var (first, follow): ([Symbol : Set<Symbol>], [NonTerminal : Set<Symbol>])
     var groupedProductions: [NonTerminal: [Production]]
@@ -58,7 +59,8 @@ public class LLParser: DeterministicParser {
     /// vocabulary. Once enabled, EOF insertions outside it are rejected.
     /// Only exact, nonempty `.string` entries authorize insertion, never patterns.
     /// `continuationInsertionTerminals` separately opts into one fixed-token
-    /// insertion across nullable tails, proved against two actual input tokens.
+    /// insertion across nullable tails, or one missing leading nonterminal,
+    /// proved against two actual input tokens. Required holes invent no token.
     /// Strict parsing is unaffected; callers must still validate repair replay.
     public init(grammar: Grammar, eofCompletionTerminals: Set<Terminal> = [],
                 continuationInsertionTerminals: Set<Terminal> = []) {
@@ -556,6 +558,7 @@ public class LLParser: DeterministicParser {
                     contextStack.append(nt)
 
                     var production: Production?
+                    var leadingHole: (rule: NonTerminal, point: (terminal: Terminal, range: Range<String.Index>?))?
                     do {
                         if let planned = plannedInsertion {
                             production = predict(A: nt, lookahead: planned.terminal, requireUnique: true)
@@ -604,6 +607,16 @@ public class LLParser: DeterministicParser {
                                 reuse?.enabled = false
                                 reuse?.metrics.recoveryFallback = true
                             }
+                            if production == nil, boundaries.isEmpty,
+                               let missing = leadingNonterminalHole(for: nt, pending: parseStack,
+                                   lookahead: lookahead.terminal, next: next) {
+                                production = missing.production
+                                leadingHole = (missing.rule, lookahead)
+                                // Hole-dependent derivations are not accepted
+                                // source-token completions and must not hit memos.
+                                reuse?.enabled = false
+                                reuse?.metrics.recoveryFallback = true
+                            }
                         }
                     }
 
@@ -622,7 +635,20 @@ public class LLParser: DeterministicParser {
                         }
                         if reuse != nil { completionStarts.append(cursor.position) }
                         parseStack.push(.reduce(parent: nt, childCount: validSymbols.count))
-                        for symbol in validSymbols.reversed() {
+                        if let hole = leadingHole {
+                            let missing = hole.rule
+                            let point = hole.point
+                            diagnostics.append(SyntaxError(reason: .noViableAlternative,
+                                message: "Missing \(missing.name) before \(point.terminal) while parsing \(nt.name).",
+                                range: point.range, context: contextStack + [missing],
+                                expected: expected(missing).compactMap(\.terminal).filter { !$0.isEmpty },
+                                found: point.terminal, source: stream.source))
+                            // The first required child occupies a real grammar
+                            // slot, but consumes no source and invents no token.
+                            capture?.hole(missing, at: cursor.position)
+                            resultStack.append(.empty)
+                        }
+                        for symbol in validSymbols.dropFirst(leadingHole == nil ? 0 : 1).reversed() {
                             parseStack.push(.symbol(symbol))
                         }
                         // `contextStack`'s entry for `nt` is popped by the
@@ -816,6 +842,31 @@ public class LLParser: DeterministicParser {
                   predictsPrefix([terminal, lookahead, next], pending: proof, exactFirst: true) else { continue }
             guard result == nil else { return nil }
             result = (terminal, nullable)
+        }
+        return result
+    }
+
+    /// A fixed authored marker can identify a production even when its first
+    /// required nonterminal is missing. Prove the remaining grammar against two
+    /// real tokens, omitting exactly that one child. A second candidate means
+    /// ambiguity. Existing FOLLOW holes win; terminals and nullable prefixes are
+    /// never omitted by this policy. It uses the existing finite vocabulary.
+    private func leadingNonterminalHole(for rule: NonTerminal, pending: Stack<StackItem>,
+        lookahead: Terminal, next: Terminal) -> (production: Production, rule: NonTerminal)? {
+        guard continuationInsertionTerminals.contains(lookahead),
+              case .string(let spelling) = lookahead, !spelling.isEmpty,
+              !lookaheadMatchesFollow(of: rule, lookahead: lookahead) else { return nil }
+        var result: (production: Production, rule: NonTerminal)?
+        for production in groupedProductions[rule] ?? [] {
+            let symbols = production.rule.filter { $0 != eps }
+            guard symbols.count > 1, case .nonTerminal(let missing) = symbols[0], missing != rule,
+                  let starts = first[.nonTerminal(missing)], !starts.isEmpty, !starts.contains(eps),
+                  !lookaheadMatchesFirst(of: missing, lookahead: lookahead) else { continue }
+            var proof = pending
+            for child in symbols.dropFirst().reversed() { proof.push(.symbol(child)) }
+            guard predictsPrefix([lookahead, next], pending: proof, exactFirst: true) else { continue }
+            guard result == nil else { return nil }
+            result = (production, missing)
         }
         return result
     }

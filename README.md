@@ -818,3 +818,22 @@ The capture mirrors actual reductions and leaf emissions; it performs no second
 recognition or token scan. It executes fresh without source-token memos. Legacy
 callers allocate no annotated tree. Consumers should expose incomplete analysis
 separately, retain diagnostics, and keep compiler/execution gates in place.
+
+### A missing required leading nonterminal
+
+With the finite continuation vocabulary configured, recovery may select a unique
+production whose first required nonterminal is missing before an authored fixed
+marker. The marker and next real token must match the remaining grammar through
+the existing bounded prefix proof. A second successful production means ambiguity
+and causes abstention. Nullable prefixes, terminals, unproductive rules, EOF and
+invalid lookahead are not omitted; ordinary FOLLOW-based holes retain priority.
+Active boundary policies also retain priority.
+
+The parser records the original cursor as a typed nonterminal hole and proceeds
+through the chosen production's remaining children. It emits no token repair,
+consumes no source for the hole and invents no identifier or value. The classic
+tree uses `.empty`; `parseWithRecoverySyntax` retains the missing rule identity.
+Further source-token memo hits are disabled and recovery-dependent completions
+are not retained. Strict parsing and the default empty-vocabulary policy are
+unchanged. `LeadingNonterminalHoleTests` covers unique/ambiguous grammar choices,
+source retention, lexical failures, FOLLOW precedence and warm/fresh equivalence.

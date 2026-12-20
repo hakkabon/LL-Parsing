@@ -716,3 +716,18 @@ MIT License — see [LICENSE](LICENSE) for details.
 `LLParseSession` reuses clean completed rules inside the predictive parser. See
 [Native parse sessions](Docs/NativeParseSessions.md) for safety rules, work metrics
 and recovery fallback behavior. The existing stateless API is unchanged.
+
+### Replaying recovery edits
+
+`LLRecoveryReplay(stream:edits:)` interprets `LLParser.parseWithRecovery` repairs
+in original input-cursor coordinates and exposes a repaired `TokenStream` over
+the unchanged source. Its `edits` use evolving-stream coordinates, suitable for
+`Parser.ParseRecoverySourceMap`. Insertions have zero-width source anchors;
+deletions validate the expected terminal. Repairs are ordered and cannot consume
+an original token twice. This adapter is for LL repairs, not for other engines'
+already-normalized repair sequences.
+
+Always strictly parse the replay before treating it as a complete repaired
+program. Panic recovery can abandon a nonterminal without supplying all necessary
+repairs; a partial recovery tree is not proof of acceptance. The replay adapter
+changes neither LL recovery policy nor production parser behavior.

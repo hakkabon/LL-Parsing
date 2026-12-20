@@ -39,6 +39,10 @@ public class LLParser: DeterministicParser {
      }
     
     let grammar: Grammar
+    /// Explicit finite spellings (or normalized names for finite lexical rules),
+    /// never token classes such as identifiers/numbers. Empty preserves legacy
+    /// recovery. Parser identity also keeps this immutable policy cache-local.
+    private let eofCompletionTerminals: Set<Terminal>
     var (first, follow): ([Symbol : Set<Symbol>], [NonTerminal : Set<Symbol>])
     var groupedProductions: [NonTerminal: [Production]]
     let eps: Symbol // epsilon symbol
@@ -47,7 +51,12 @@ public class LLParser: DeterministicParser {
                    "'", "}", "]", ":]", ")", ";", "/", "*", "?", "??", ":="]
     let keywords: [String] = []
 
-    public init(grammar: Grammar) {
+    /// Opt in to nullable EOF completion with the language's finite-token
+    /// vocabulary. Once enabled, EOF insertions outside it are rejected.
+    /// Only exact, nonempty `.string` entries authorize insertion, never patterns.
+    /// Strict parsing is unaffected; callers must still validate repair replay.
+    public init(grammar: Grammar, eofCompletionTerminals: Set<Terminal> = []) {
+        self.eofCompletionTerminals = eofCompletionTerminals
         self.grammar = grammar
         (first,follow) = grammar.firstAndFollow()
         groupedProductions = Dictionary(grouping: grammar.productions, by: \.goal)
@@ -327,6 +336,18 @@ public class LLParser: DeterministicParser {
                 rejected = true
                 break parseLoop
             }
+            // Apply the EOF vocabulary before either ordinary terminal recovery
+            // or boundary unwinding can manufacture a missing semantic token.
+            if !eofCompletionTerminals.isEmpty, cursor.position >= stream.count,
+               case .symbol(.terminal(let terminal)) = predictedItem,
+               terminal != .meta(.eof), !canCompleteAtEOF(terminal) {
+                diagnostics.append(SyntaxError(reason: .prematureEndOfInput,
+                    message: "Unexpected end of input; required \(terminal) cannot be synthesized by EOF completion.",
+                    range: nil, context: contextStack, expected: [terminal],
+                    found: .meta(.eof), source: stream.source))
+                rejected = true
+                break parseLoop
+            }
             if !boundaries.isEmpty, case .symbol = predictedItem, let lookahead = try? cursor.peek() {
                 if boundaryIndex.discardedClosings.contains(cursor.position) {
                     diagnostics.append(SyntaxError(reason: .extraToken,
@@ -512,6 +533,9 @@ public class LLParser: DeterministicParser {
                         continue
                     }
 
+                    if production == nil, cursor.position >= stream.count {
+                        production = nullableEOFProduction(for: nt, pending: parseStack)
+                    }
                     if production == nil, let lookahead = try? cursor.peek() {
                         // Evidence must distinguish true EOF from a deferred
                         // lexical error; the ordinary forgiving peek cannot.
@@ -634,6 +658,57 @@ public class LLParser: DeterministicParser {
         )
     }
 
+    private func canCompleteAtEOF(_ terminal: Terminal) -> Bool {
+        // A regex, range or alternative list is a class, not an insertion
+        // spelling. Match exact vocabulary entries rather than token patterns.
+        guard case .string(let spelling) = terminal, !spelling.isEmpty else { return false }
+        return eofCompletionTerminals.contains(terminal)
+    }
+
+    private func uniqueNullableProduction(for rule: NonTerminal) -> Production? {
+        let candidates = (groupedProductions[rule] ?? []).filter {
+            grammar.first(of: $0.rule, using: first).contains(eps)
+        }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    /// At true EOF, prove the entire pending suffix before selecting an epsilon
+    /// derivation whose FOLLOW token is missing. Only unique nullable rules and
+    /// explicitly permitted finite terminals may remain. A required expression,
+    /// ambiguous nullable rule or exhausted budget makes us abstain; we never
+    /// search for a production that invents a semantic value to finish the file.
+    private func nullableEOFProduction(for rule: NonTerminal,
+        pending: Stack<StackItem>) -> Production? {
+        guard !eofCompletionTerminals.isEmpty,
+              let production = uniqueNullableProduction(for: rule) else { return nil }
+        var pending = pending
+        // Also prove the selected nullable derivation itself: a single parent
+        // production can still hide ambiguous or cyclic nullable children.
+        for symbol in production.rule.reversed() where symbol != eps {
+            pending.push(.symbol(symbol))
+        }
+        var needsInsertion = false
+        for _ in 0..<max(32, grammar.productions.count * 2) {
+            guard let item = pending.pop() else { return nil }
+            guard case .symbol(let symbol) = item else { continue }
+            switch symbol {
+            case .terminal(let terminal):
+                if terminal == .meta(.eof) {
+                    return pending.isEmpty && needsInsertion ? production : nil
+                }
+                guard canCompleteAtEOF(terminal) else { return nil }
+                needsInsertion = true
+            case .nonTerminal(let child):
+                guard let nullable = uniqueNullableProduction(for: child) else { return nil }
+                for symbol in nullable.rule.reversed() where symbol != eps {
+                    pending.push(.symbol(symbol))
+                }
+            case .metaSymbol: return nil
+            }
+        }
+        return nil
+    }
+
     /// A missing separator can hide the FOLLOW token needed to predict an
     /// optional list tail. Before panic-skipping authored input, test the actual
     /// pending derivation: a single missing terminal must unlock both a unique
@@ -642,10 +717,7 @@ public class LLParser: DeterministicParser {
     private func nullableContinuationProduction(for nonTerminal: NonTerminal,
         pending: Stack<StackItem>, lookahead: Terminal, next: Terminal) -> Production? {
         guard lookahead != .meta(.eof) else { return nil }
-        let nullable = (groupedProductions[nonTerminal] ?? []).filter {
-            grammar.first(of: $0.rule, using: first).contains(eps)
-        }
-        guard nullable.count == 1 else { return nil }
+        guard let nullable = uniqueNullableProduction(for: nonTerminal) else { return nil }
         // Inspect a copy only on prediction failure. Reductions finish already
         // parsed children; they do not consume input or obscure the continuation.
         var pending = pending
@@ -674,7 +746,7 @@ public class LLParser: DeterministicParser {
             case .terminal(let terminal):
                 guard terminal.matches(input[consumed]) else { return nil }
                 consumed += 1
-                if consumed == input.count { return nullable[0] }
+                if consumed == input.count { return nullable }
             case .nonTerminal(let rule):
                 guard let production = predict(A: rule, lookahead: input[consumed], requireUnique: true) else { return nil }
                 for child in production.rule.reversed() where child != eps {

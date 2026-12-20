@@ -743,3 +743,27 @@ existing recovery policy. The speculative prefix is bounded and never changes
 strict parsing. No language-specific separator names or token-scanning fallback
 are involved. `NullableContinuationRecoveryTests` covers this policy, including
 malformed lists that share their first token with a statement.
+
+### Explicit EOF completion
+
+Construct `LLParser(grammar:eofCompletionTerminals:)` to opt in to completing
+nullable tails at true EOF. Supply exact finite literal terminals, or their
+normalized lexical names; exclude identifier, number and other semantic token
+classes. Only nonempty `.string` entries authorize insertion: regexes, ranges
+and lists cannot supply an invented spelling. The default empty set preserves
+legacy recovery, and strict parsing is unchanged.
+
+Before exposing a missing FOLLOW terminal, the parser proves that the whole
+pending suffix can finish using unique nullable productions and permitted
+terminals only. This uses the same bounded prediction budget as separator
+recovery. Required semantic content, ambiguity or an exhausted budget causes
+abstention. Once enabled, the vocabulary also guards EOF terminal insertions
+before ordinary recovery or boundary unwinding can synthesize an undeclared
+token. No source token is deleted or rewritten by EOF completion.
+
+Replay and strictly validate the proposed edits with `LLRecoveryReplay`; legacy
+panic recovery can still abandon a required nonterminal and label a partial tree
+`recovered`. That label alone is not proof of whole-input acceptance. The policy
+is immutable per parser, so `LLParseSession`'s existing parser-identity check
+covers it without a second cache configuration contract. EOF completion does not
+claim incremental reuse for recovery-generated syntax.

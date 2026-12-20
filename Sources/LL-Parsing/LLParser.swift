@@ -263,7 +263,7 @@ public class LLParser: DeterministicParser {
     }
 
     internal func parseWithRecovery<S: TokenStream>(stream: S, boundaries: [LLRecoveryBoundary],
-                                                   reuse: LLNativeReuse?) -> LLParseResult {
+                                                   reuse: LLNativeReuse?, capture: LLRecoverySyntaxCapture? = nil) -> LLParseResult {
         var completionStarts: [Int] = []
         var diagnostics: [ParseDiagnostic] = []
         var recoveryEdits: [RecoveryEdit] = []
@@ -396,6 +396,11 @@ public class LLParser: DeterministicParser {
                                 found: lookahead.terminal, source: stream.source))
                             recoveryEdits.append(.insert(terminal: terminal, atToken: cursor.position))
                         }
+                        if case .terminal(let terminal) = symbol {
+                            capture?.inserted(terminal, at: cursor.position)
+                        } else if case .nonTerminal(let rule) = symbol {
+                            capture?.hole(rule, at: cursor.position)
+                        }
                         resultStack.append(.empty)
                         continue
                     }
@@ -410,6 +415,7 @@ public class LLParser: DeterministicParser {
                     children = Array(resultStack[range])
                     resultStack.removeSubrange(range)
                 }
+                capture?.reduce(nonTerminal, count: childCount)
                 let completed = ParseTree.node(nonTerminal, children: children)
                 resultStack.append(completed)
                 if reuse != nil, let start = completionStarts.popLast() {
@@ -501,9 +507,11 @@ public class LLParser: DeterministicParser {
                             range: peeked.range, context: contextStack, expected: [terminal],
                             found: peeked.terminal, source: stream.source))
                         recoveryEdits.append(.insert(terminal: terminal, atToken: planned.position))
+                        capture?.inserted(terminal, at: cursor.position)
                         resultStack.append(.empty)
                         plannedInsertion = nil
                     } else if terminal.matches(peeked.terminal) {
+                        capture?.source(at: cursor.position)
                         resultStack.append(peeked.range.map(ParseTree.leaf) ?? .empty)
                         cursor.advance()
                     } else if terminal.matches(cursor.peek(ahead: 1).terminal) {
@@ -534,6 +542,7 @@ public class LLParser: DeterministicParser {
                             found: peeked.terminal,
                             source: stream.source))
                         recoveryEdits.append(.insert(terminal: terminal, atToken: cursor.position))
+                        capture?.inserted(terminal, at: cursor.position)
                         resultStack.append(.empty)
                     }
                 }
@@ -677,6 +686,7 @@ public class LLParser: DeterministicParser {
                             // qualifies): treat `nt` as having matched
                             // nothing and resume with its parent's
                             // remaining symbols.
+                            capture?.hole(nt, at: cursor.position)
                             resultStack.append(.empty)
                             leaveContext()
                         } else {

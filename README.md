@@ -796,3 +796,25 @@ rules are configured. Strict parsing and default recovery remain unchanged.
 operators, missing operands, lexical failures, pattern terminals, boundary
 priority and warm/fresh source-coordinate parity. Continue to replay and strictly
 validate repairs before treating them as complete programs.
+
+### Recovery syntax and holes
+
+`parseWithRecoverySyntax(stream:boundaries:)` runs the same recovery algorithm
+with opt-in provenance. Its `result` is the classic `LLParseResult`; its `syntax`
+uses Parser's existing `SyntaxTree` with `LLRecoverySyntaxLeaf` values:
+
+- `.source(atToken:)`: an authored token's original input ordinal.
+- `.inserted(terminal:atToken:)`: a recovery insertion at the original LL cursor.
+- `.hole(rule:atToken:)`: an abandoned required nonterminal at lookahead; it has
+  no token, spelling or source identity.
+
+A real epsilon derivation remains a named node with zero children. Original
+ordinals must be mapped through the original lexical snapshot, not interpreted
+as repaired-stream ordinals. Rejected fragments have no annotated start result;
+a finished recovery path may still contain a hole for the start rule itself.
+Neither `syntax != nil` nor classic `status == .recovered` certifies acceptance.
+
+The capture mirrors actual reductions and leaf emissions; it performs no second
+recognition or token scan. It executes fresh without source-token memos. Legacy
+callers allocate no annotated tree. Consumers should expose incomplete analysis
+separately, retain diagnostics, and keep compiler/execution gates in place.

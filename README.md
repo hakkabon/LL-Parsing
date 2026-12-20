@@ -731,3 +731,15 @@ Always strictly parse the replay before treating it as a complete repaired
 program. Panic recovery can abandon a nonterminal without supplying all necessary
 repairs; a partial recovery tree is not proof of acceptance. The replay adapter
 changes neither LL recovery policy nor production parser behavior.
+
+### Missing separators after nullable tails
+
+Recovery can finish a nullable grammar tail before inserting a missing pending
+terminal. It requires a unique nullable production, the pending terminal in that
+rule's FOLLOW set, and two input tokens matching the subsequent grammar
+continuation without additional repairs. Ambiguous predictions, mandatory tails
+and EOF do not authorize this shortcut; an already-present separator retains the
+existing recovery policy. The speculative prefix is bounded and never changes
+strict parsing. No language-specific separator names or token-scanning fallback
+are involved. `NullableContinuationRecoveryTests` covers this policy, including
+malformed lists that share their first token with a statement.

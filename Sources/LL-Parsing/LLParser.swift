@@ -496,7 +496,7 @@ public class LLParser: DeterministicParser {
                     }
                     contextStack.append(nt)
 
-                    let production: Production?
+                    var production: Production?
                     do {
                         production = try predict(A: nt, cursor: cursor)
                     } catch {
@@ -510,6 +510,17 @@ public class LLParser: DeterministicParser {
                         parseStack.push(.symbol(predictedSymbol))
                         leaveContext()
                         continue
+                    }
+
+                    if production == nil, let lookahead = try? cursor.peek() {
+                        // Evidence must distinguish true EOF from a deferred
+                        // lexical error; the ordinary forgiving peek cannot.
+                        let next: Terminal? = cursor.position + 1 < stream.count
+                            ? try? stream.terminal(at: cursor.position + 1).terminal : .meta(.eof)
+                        if let next {
+                            production = nullableContinuationProduction(for: nt, pending: parseStack,
+                                lookahead: lookahead.terminal, next: next)
+                        }
                     }
 
                     if let production {
@@ -623,6 +634,58 @@ public class LLParser: DeterministicParser {
         )
     }
 
+    /// A missing separator can hide the FOLLOW token needed to predict an
+    /// optional list tail. Before panic-skipping authored input, test the actual
+    /// pending derivation: a single missing terminal must unlock both a unique
+    /// nullable production here and a continuation starting at today's token.
+    /// No terminal spelling or language-specific list rule enters this policy.
+    private func nullableContinuationProduction(for nonTerminal: NonTerminal,
+        pending: Stack<StackItem>, lookahead: Terminal, next: Terminal) -> Production? {
+        guard lookahead != .meta(.eof) else { return nil }
+        let nullable = (groupedProductions[nonTerminal] ?? []).filter {
+            grammar.first(of: $0.rule, using: first).contains(eps)
+        }
+        guard nullable.count == 1 else { return nil }
+        // Inspect a copy only on prediction failure. Reductions finish already
+        // parsed children; they do not consume input or obscure the continuation.
+        var pending = pending
+        var separator: Terminal?
+        while let item = pending.pop() {
+            guard case .symbol(let symbol) = item else { continue }
+            guard case .terminal(let terminal) = symbol, terminal != .meta(.eof),
+                  terminal != .meta(grammar.epsilon),
+                  lookaheadMatchesFollow(of: nonTerminal, lookahead: terminal),
+                  !terminal.matches(lookahead), !terminal.matches(next) else { return nil }
+            separator = terminal
+            break
+        }
+        guard separator != nil else { return nil }
+        // Prove a short grammar prefix, not just membership in FIRST. An
+        // identifier might begin either an assignment or another list element;
+        // requiring the next token to fit avoids inventing a separator for a
+        // missing comma. This is bounded prediction with no repairs or search.
+        let input = [lookahead, next]
+        var consumed = 0
+        let limit = max(32, grammar.productions.count * 2)
+        for _ in 0..<limit {
+            guard let item = pending.pop() else { return nil }
+            guard case .symbol(let symbol) = item else { continue }
+            switch symbol {
+            case .terminal(let terminal):
+                guard terminal.matches(input[consumed]) else { return nil }
+                consumed += 1
+                if consumed == input.count { return nullable[0] }
+            case .nonTerminal(let rule):
+                guard let production = predict(A: rule, lookahead: input[consumed], requireUnique: true) else { return nil }
+                for child in production.rule.reversed() where child != eps {
+                    pending.push(.symbol(child))
+                }
+            case .metaSymbol: return nil
+            }
+        }
+        return nil
+    }
+
     /// Returns `true` if `lookahead` matches some non-epsilon terminal in
     /// FIRST(`nonTerminal`).
     private func lookaheadMatchesFirst(of nonTerminal: NonTerminal, lookahead: Terminal) -> Bool {
@@ -644,8 +707,11 @@ public class LLParser: DeterministicParser {
     }
 
     private func predict<S: TokenStream>(A: NonTerminal, cursor: StreamCursor<S>) throws -> Production? {
+        try predict(A: A, lookahead: cursor.peek().terminal)
+    }
+
+    private func predict(A: NonTerminal, lookahead terminal: Terminal, requireUnique: Bool = false) -> Production? {
         guard let productions = groupedProductions[A] else { return nil }
-        let (terminal, _) = try cursor.peek()
         var prediction: Production?
 
         for production in productions {
@@ -680,6 +746,7 @@ public class LLParser: DeterministicParser {
             if matchFirst || matchFollow {
                 if prediction != nil {
                     LLParserLog.warning("LL(1) conflict \(prediction!) vs \(production)")
+                    if requireUnique { return nil }
                 }
                 if prediction == nil {
                     prediction = production

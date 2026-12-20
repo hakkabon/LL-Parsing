@@ -47,6 +47,7 @@ public class LLParser: DeterministicParser {
     /// insertions or an authored marker after one required leading hole.
     /// Separate from the EOF-only policy.
     private let continuationInsertionTerminals: Set<Terminal>
+    private let continuationHoleNonterminals: Set<NonTerminal>
     var (first, follow): ([Symbol : Set<Symbol>], [NonTerminal : Set<Symbol>])
     var groupedProductions: [NonTerminal: [Production]]
     let eps: Symbol // epsilon symbol
@@ -61,9 +62,14 @@ public class LLParser: DeterministicParser {
     /// `continuationInsertionTerminals` separately opts into one fixed-token
     /// insertion across nullable tails, or one missing leading nonterminal,
     /// proved against two actual input tokens. Required holes invent no token.
+    /// `continuationHoleNonterminals` opts into omitting one required finite-token
+    /// role after unique nullable tails. Two real continuation tokens must match;
+    /// no alternative spelling is selected and no source token is consumed.
     /// Strict parsing is unaffected; callers must still validate repair replay.
     public init(grammar: Grammar, eofCompletionTerminals: Set<Terminal> = [],
-                continuationInsertionTerminals: Set<Terminal> = []) {
+                continuationInsertionTerminals: Set<Terminal> = [],
+                continuationHoleNonterminals: Set<NonTerminal> = []) {
+        self.continuationHoleNonterminals = continuationHoleNonterminals
         self.continuationInsertionTerminals = continuationInsertionTerminals
         self.eofCompletionTerminals = eofCompletionTerminals
         self.grammar = grammar
@@ -271,6 +277,7 @@ public class LLParser: DeterministicParser {
         var recoveryEdits: [RecoveryEdit] = []
         var cursor = StreamCursor(stream: stream)
         var plannedInsertion: (terminal: Terminal, position: Int)?
+        var plannedHole: (rule: NonTerminal, position: Int)?
         var parseStack = Stack<StackItem>()
         var resultStack = [ParseTree]()
 
@@ -354,6 +361,10 @@ public class LLParser: DeterministicParser {
                     message: "Recovery continuation did not reach its proven insertion point.",
                     range: nil, context: contextStack, expected: [planned.terminal], source: stream.source))
                 rejected = true
+                break parseLoop
+            }
+            if plannedHole != nil, case .symbol(.terminal) = predictedItem {
+                rejected = true // A proven hole path cannot consume a terminal before its slot.
                 break parseLoop
             }
             // Apply the EOF vocabulary before either ordinary terminal recovery
@@ -550,6 +561,21 @@ public class LLParser: DeterministicParser {
                 }
 
                 if case .nonTerminal(let nt) = predictedSymbol {
+                    if let planned = plannedHole, planned.rule == nt {
+                        guard cursor.position == planned.position, let point = try? cursor.peek() else {
+                            rejected = true
+                            break parseLoop
+                        }
+                        diagnostics.append(SyntaxError(reason: .noViableAlternative,
+                            message: "Missing \(nt.name) before \(point.terminal).",
+                            range: point.range, context: contextStack + [nt],
+                            expected: expected(nt).compactMap(\.terminal).filter { !$0.isEmpty },
+                            found: point.terminal, source: stream.source))
+                        capture?.hole(nt, at: cursor.position)
+                        resultStack.append(.empty)
+                        plannedHole = nil
+                        continue
+                    }
                     if let (tree, end) = reuse?.reuse(nt, at: cursor.position) {
                         resultStack.append(tree)
                         cursor.advance(to: end)
@@ -560,7 +586,9 @@ public class LLParser: DeterministicParser {
                     var production: Production?
                     var leadingHole: (rule: NonTerminal, point: (terminal: Terminal, range: Range<String.Index>?))?
                     do {
-                        if let planned = plannedInsertion {
+                        if plannedHole != nil {
+                            production = uniqueNullableProduction(for: nt)
+                        } else if let planned = plannedInsertion {
                             production = predict(A: nt, lookahead: planned.terminal, requireUnique: true)
                         } else {
                             production = try predict(A: nt, cursor: cursor)
@@ -578,7 +606,7 @@ public class LLParser: DeterministicParser {
                         continue
                     }
 
-                    if plannedInsertion != nil, production == nil {
+                    if (plannedInsertion != nil || plannedHole != nil), production == nil {
                         diagnostics.append(SyntaxError(reason: .internalError,
                             message: "Recovery continuation could not predict its proven nullable path.",
                             range: nil, context: contextStack, source: stream.source))
@@ -604,6 +632,14 @@ public class LLParser: DeterministicParser {
                                 // Source-token memos do not encode virtual input.
                                 // Recovery revisions are already excluded from
                                 // future session caches; disable further hits now.
+                                reuse?.enabled = false
+                                reuse?.metrics.recoveryFallback = true
+                            }
+                            if production == nil, boundaries.isEmpty,
+                               let missing = continuationHole(for: nt, pending: parseStack,
+                                   lookahead: lookahead.terminal, next: next) {
+                                production = missing.production
+                                plannedHole = (missing.rule, cursor.position)
                                 reuse?.enabled = false
                                 reuse?.metrics.recoveryFallback = true
                             }
@@ -844,6 +880,39 @@ public class LLParser: DeterministicParser {
             result = (terminal, nullable)
         }
         return result
+    }
+
+    /// Omit one explicitly authorized required role, never a guessed spelling.
+    /// Only unique epsilon derivations may precede it on the actual stack. The
+    /// skipped role must consist of finite configured tokens; this excludes
+    /// names/values and nullable roles. The remaining stack must recognize two
+    /// real tokens without any other recovery. Bounds also reject cyclic tails.
+    private func continuationHole(for rule: NonTerminal, pending: Stack<StackItem>,
+        lookahead: Terminal, next: Terminal) -> (production: Production, rule: NonTerminal)? {
+        guard !continuationHoleNonterminals.isEmpty, lookahead != .meta(.eof),
+              let nullable = uniqueNullableProduction(for: rule) else { return nil }
+        var proof = pending
+        for child in nullable.rule.reversed() where child != eps { proof.push(.symbol(child)) }
+        for _ in 0..<max(32, grammar.productions.count * 2) {
+            guard let item = proof.pop() else { return nil }
+            guard case .symbol(let symbol) = item else { continue }
+            guard case .nonTerminal(let candidate) = symbol else { return nil }
+            if continuationHoleNonterminals.contains(candidate) {
+                guard let productions = groupedProductions[candidate], !productions.isEmpty,
+                      productions.allSatisfy({ production in
+                          production.rule.count == 1 && production.rule.allSatisfy { symbol in
+                              guard case .terminal(let terminal) = symbol,
+                                    case .string(let spelling) = terminal, !spelling.isEmpty else { return false }
+                              return continuationInsertionTerminals.contains(terminal)
+                          }
+                      }), !lookaheadMatchesFirst(of: candidate, lookahead: lookahead),
+                      predictsPrefix([lookahead, next], pending: proof) else { return nil }
+                return (nullable, candidate)
+            }
+            guard let empty = uniqueNullableProduction(for: candidate) else { return nil }
+            for child in empty.rule.reversed() where child != eps { proof.push(.symbol(child)) }
+        }
+        return nil
     }
 
     /// A fixed authored marker can identify a production even when its first

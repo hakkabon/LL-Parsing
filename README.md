@@ -837,3 +837,20 @@ Further source-token memo hits are disabled and recovery-dependent completions
 are not retained. Strict parsing and the default empty-vocabulary policy are
 unchanged. `LeadingNonterminalHoleTests` covers unique/ambiguous grammar choices,
 source retention, lexical failures, FOLLOW precedence and warm/fresh equivalence.
+
+### A missing finite-token role across nullable tails
+
+`continuationHoleNonterminals` separately opts into preserving one required role
+as a hole after uniquely nullable expression/list tails. Each alternative of
+the configured role must be exactly one nonempty literal in the finite
+`continuationInsertionTerminals` vocabulary. The bounded stack proof recognizes
+two real continuation tokens without additional repairs; lexical errors,
+compound/nullable roles and active boundary policies cause abstention. No
+alternative spelling is chosen. This supports a missing relational operator
+without guessing which comparison the author intended.
+
+The nullable path consumes no input before the proven hole slot. Recovery emits
+one diagnostic and a typed hole, disables further memo hits, and keeps recovered
+completions out of future caches. The default policy and strict parsing remain
+unchanged. This is prefix evidence, not whole-input acceptance: consumers still
+validate operand provenance, enclosing syntax and compilation gates.

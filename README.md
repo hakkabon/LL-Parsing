@@ -854,3 +854,23 @@ one diagnostic and a typed hole, disables further memo hits, and keeps recovered
 completions out of future caches. The default policy and strict parsing remain
 unchanged. This is prefix evidence, not whole-input acceptance: consumers still
 validate operand provenance, enclosing syntax and compilation gates.
+
+### Unfinished required suffixes at authored delimiters
+
+`requiredSuffixBoundaries` separately opts into retaining a parsed prefix when a
+configured `continuationHoleNonterminals` role cannot start at an authored
+boundary. The remaining direct siblings must all be required nonterminals. The
+proof stops at their immediate parent's reduction and requires the next grammar
+symbol to be that exact configured delimiter. Delimiter plus the next real token
+must match the normal continuation without edits. Required terminals, ancestor
+reductions, nullable siblings, invalid lookahead and active boundary policies
+cause abstention; no structural punctuation is inferred.
+
+Recovery emits one incomplete-suffix diagnostic and typed holes in grammar order,
+without consuming source or selecting missing spellings. The normal parent
+reduction retains its authored prefix. Further memo hits are disabled and the
+recovered revision is not cached. Consumers must keep this evidence separate
+from accepted syntax and validate authored enclosing frames. For example, a
+language kit can expose `if x then ...` as an incomplete condition without
+claiming the author intended a predicate or a comparison. Default recovery and
+strict parsing are unchanged.

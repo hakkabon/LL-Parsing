@@ -48,6 +48,7 @@ public class LLParser: DeterministicParser {
     /// Separate from the EOF-only policy.
     private let continuationInsertionTerminals: Set<Terminal>
     private let continuationHoleNonterminals: Set<NonTerminal>
+    private let requiredSuffixBoundaries: Set<Terminal>
     var (first, follow): ([Symbol : Set<Symbol>], [NonTerminal : Set<Symbol>])
     var groupedProductions: [NonTerminal: [Production]]
     let eps: Symbol // epsilon symbol
@@ -65,10 +66,15 @@ public class LLParser: DeterministicParser {
     /// `continuationHoleNonterminals` opts into omitting one required finite-token
     /// role after unique nullable tails. Two real continuation tokens must match;
     /// no alternative spelling is selected and no source token is consumed.
+    /// `requiredSuffixBoundaries` separately permits an unfinished required suffix
+    /// beginning at an authorized hole role to stop at an authored enclosing
+    /// delimiter. Only direct required nonterminal siblings may be abandoned.
     /// Strict parsing is unaffected; callers must still validate repair replay.
     public init(grammar: Grammar, eofCompletionTerminals: Set<Terminal> = [],
                 continuationInsertionTerminals: Set<Terminal> = [],
-                continuationHoleNonterminals: Set<NonTerminal> = []) {
+                continuationHoleNonterminals: Set<NonTerminal> = [],
+                requiredSuffixBoundaries: Set<Terminal> = []) {
+        self.requiredSuffixBoundaries = requiredSuffixBoundaries
         self.continuationHoleNonterminals = continuationHoleNonterminals
         self.continuationInsertionTerminals = continuationInsertionTerminals
         self.eofCompletionTerminals = eofCompletionTerminals
@@ -622,6 +628,27 @@ public class LLParser: DeterministicParser {
                         let next: Terminal? = cursor.position + 1 < stream.count
                             ? try? stream.terminal(at: cursor.position + 1).terminal : .meta(.eof)
                         if let next {
+                            if boundaries.isEmpty,
+                               let suffix = unfinishedRequiredSuffix(for: nt, pending: parseStack,
+                                   lookahead: lookahead.terminal, next: next) {
+                                // The proof stops at this production's reduction.
+                                // Emit every missing child in grammar order, then
+                                // let that normal reduction retain the parsed prefix.
+                                diagnostics.append(SyntaxError(reason: .noViableAlternative,
+                                    message: "Incomplete required suffix before \(lookahead.terminal) while parsing \(nt.name).",
+                                    range: lookahead.range, context: contextStack,
+                                    expected: expected(nt).compactMap(\.terminal).filter { !$0.isEmpty },
+                                    found: lookahead.terminal, source: stream.source))
+                                for (index, missing) in ([nt] + suffix).enumerated() {
+                                    if index > 0 { _ = parseStack.pop() }
+                                    capture?.hole(missing, at: cursor.position)
+                                    resultStack.append(.empty)
+                                }
+                                reuse?.enabled = false
+                                reuse?.metrics.recoveryFallback = true
+                                leaveContext()
+                                continue parseLoop
+                            }
                             production = nullableContinuationProduction(for: nt, pending: parseStack,
                                 lookahead: lookahead.terminal, next: next)
                             if production == nil, boundaries.isEmpty,
@@ -880,6 +907,41 @@ public class LLParser: DeterministicParser {
             result = (terminal, nullable)
         }
         return result
+    }
+
+    /// Preserve a recognized prefix when an authored enclosing delimiter is
+    /// already present. Never cross a required terminal or a second reduction:
+    /// that would invent structural punctuation or guess an ancestor boundary.
+    /// The configured hole role identifies the starting slot; all remaining
+    /// direct siblings must be required nonterminals. A normal prefix proof of
+    /// delimiter plus next token ensures that parsing can resume without edits.
+    private func unfinishedRequiredSuffix(for rule: NonTerminal, pending: Stack<StackItem>,
+        lookahead: Terminal, next: Terminal) -> [NonTerminal]? {
+        guard continuationHoleNonterminals.contains(rule),
+              requiredSuffixBoundaries.contains(lookahead),
+              continuationInsertionTerminals.contains(lookahead),
+              case .string(let spelling) = lookahead, !spelling.isEmpty,
+              let starts = first[.nonTerminal(rule)], !starts.isEmpty, !starts.contains(eps),
+              !lookaheadMatchesFirst(of: rule, lookahead: lookahead) else { return nil }
+        var proof = pending
+        var missing: [NonTerminal] = []
+        for _ in 0..<max(32, grammar.productions.count * 2) {
+            guard let item = proof.pop() else { return nil }
+            switch item {
+            case .symbol(.nonTerminal(let child)):
+                guard let starts = first[.nonTerminal(child)], !starts.isEmpty,
+                      !starts.contains(eps), !lookaheadMatchesFirst(of: child, lookahead: lookahead) else { return nil }
+                missing.append(child)
+            case .reduce:
+                guard !missing.isEmpty, let boundary = proof.pop(),
+                      case .symbol(.terminal(let terminal)) = boundary,
+                      terminal == lookahead else { return nil }
+                proof.push(boundary)
+                return predictsPrefix([lookahead, next], pending: proof, exactFirst: true) ? missing : nil
+            default: return nil
+            }
+        }
+        return nil
     }
 
     /// Omit one explicitly authorized required role, never a guessed spelling.

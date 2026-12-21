@@ -879,3 +879,8 @@ For opt-in native reuse with source/hole provenance, use
 `LLParseSession.parseWithRecoverySyntax(parser:stream:boundaries:)`. See
 [annotated native sessions](Docs/NativeParseSessions.md#annotated-native-sessions)
 for its acceptance-only memo contract and linear materialization limits.
+
+Parser trace messages are formatted only when the OSLog debug category is enabled.
+This avoids repeated terminal/tree descriptions on disabled trace paths while
+preserving enabled tracing, warning behavior and result diagnostics. The lazy gate
+is private and has deterministic disabled/enabled delivery tests.

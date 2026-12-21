@@ -583,6 +583,13 @@ public class LLParser: DeterministicParser {
                         continue
                     }
                     if let (tree, end) = reuse?.reuse(nt, at: cursor.position) {
+                        if let capture, !capture.reused(tree, from: cursor.position, to: end) {
+                            diagnostics.append(SyntaxError(reason: .internalError,
+                                message: "Accepted memo does not match its source-token span.",
+                                range: nil, context: contextStack, source: stream.source))
+                            rejected = true
+                            break parseLoop
+                        }
                         resultStack.append(tree)
                         cursor.advance(to: end)
                         continue

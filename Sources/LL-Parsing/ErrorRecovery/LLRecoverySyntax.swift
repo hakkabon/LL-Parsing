@@ -39,6 +39,35 @@ public extension LLParser {
 internal final class LLRecoverySyntaxCapture {
     private var stack: [LLRecoverySyntaxTree] = []
     var root: LLRecoverySyntaxTree? { stack.count == 1 ? stack.first : nil }
+    /// A memo contains accepted source syntax only. Relocated leaves map to
+    /// consecutive original input ordinals; epsilon nodes stay named nodes.
+    /// Build locally so a malformed memo cannot partly mutate the capture stack.
+    func reused(_ tree: ParseTree, from start: Int, to end: Int) -> Bool {
+        enum Task { case visit(ParseTree); case reduce(NonTerminal, Int) }
+        var tasks: [Task] = [.visit(tree)]
+        var results: [LLRecoverySyntaxTree] = []
+        var ordinal = start
+        while let task = tasks.popLast() {
+            switch task {
+            case .visit(.empty): return false // Recovered empties are never reusable.
+            case .visit(.leaf):
+                guard ordinal < end else { return false }
+                results.append(.leaf(.source(atToken: ordinal)))
+                ordinal += 1
+            case .visit(.node(let rule, let children)):
+                tasks.append(.reduce(rule, children.count))
+                tasks.append(contentsOf: children.reversed().map(Task.visit))
+            case .reduce(let rule, let count):
+                let children = Array(results.suffix(count))
+                results.removeLast(count)
+                results.append(.node(rule, children: children))
+            }
+        }
+        guard ordinal == end, results.count == 1 else { return false }
+        stack.append(results[0])
+        return true
+    }
+
     func source(at position: Int) { stack.append(.leaf(.source(atToken: position))) }
     func inserted(_ terminal: Terminal, at position: Int) {
         stack.append(.leaf(.inserted(terminal: terminal, atToken: position)))

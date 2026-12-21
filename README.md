@@ -874,3 +874,8 @@ from accepted syntax and validate authored enclosing frames. For example, a
 language kit can expose `if x then ...` as an incomplete condition without
 claiming the author intended a predicate or a comparison. Default recovery and
 strict parsing are unchanged.
+
+For opt-in native reuse with source/hole provenance, use
+`LLParseSession.parseWithRecoverySyntax(parser:stream:boundaries:)`. See
+[annotated native sessions](Docs/NativeParseSessions.md#annotated-native-sessions)
+for its acceptance-only memo contract and linear materialization limits.

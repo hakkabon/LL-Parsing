@@ -28,10 +28,25 @@ public struct LLParseSession {
 
     public mutating func parse<S: TokenStream>(parser: LLParser, stream: S,
                                                boundaries: [LLRecoveryBoundary] = []) -> LLParseResult {
+        run(parser: parser, stream: stream, boundaries: boundaries, capture: nil)
+    }
+
+    /// Native completed-rule reuse with original-token provenance. Cached rules
+    /// come only from accepted source; holes and insertions are always captured
+    /// by this revision's real recovery run, never replayed from a memo.
+    public mutating func parseWithRecoverySyntax<S: TokenStream>(parser: LLParser, stream: S,
+        boundaries: [LLRecoveryBoundary] = []) -> LLRecoverySyntaxResult {
+        let capture = LLRecoverySyntaxCapture()
+        let result = run(parser: parser, stream: stream, boundaries: boundaries, capture: capture)
+        return LLRecoverySyntaxResult(result: result, syntax: result.status == .rejected ? nil : capture.root)
+    }
+
+    private mutating func run<S: TokenStream>(parser: LLParser, stream: S,
+        boundaries: [LLRecoveryBoundary], capture: LLRecoverySyntaxCapture?) -> LLParseResult {
         let current = LLNativeMemo(parser: parser, stream: stream, boundaries: boundaries)
         let old = previous.flatMap { $0.parser === parser && $0.boundaries == boundaries ? $0 : nil }
         let work = LLNativeReuse(old: old, current: current)
-        let result = parser.parseWithRecovery(stream: stream, boundaries: boundaries, reuse: work)
+        let result = parser.parseWithRecovery(stream: stream, boundaries: boundaries, reuse: work, capture: capture)
         metrics = work.metrics
         // No recovery-dependent completion is admitted to future snapshots.
         previous = result.status == .accepted && current.valid ? current : nil

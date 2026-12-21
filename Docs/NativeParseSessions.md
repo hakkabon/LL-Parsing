@@ -47,3 +47,19 @@ to bound retained source buffers. `reset()` releases all cached state.
 Tests compare tree shape, UTF-16 leaves, status, diagnostic context/ranges and
 repair sequences against the stateless parser, including random edits, Unicode,
 nested completions, parser/policy replacement and malformed boundaries.
+
+## Annotated native sessions
+
+`session.parseWithRecoverySyntax(parser:stream:boundaries:)` runs the same native
+memoized parser with source/hole provenance. Accepted memo trees are converted
+iteratively to consecutive original token ordinals, retaining genuine epsilon
+nodes. Conversion rejects recovered `.empty` leaves and mismatched token counts
+without partly mutating the capture stack. Native recovery captures this revision's
+holes and insertions normally; recovered results still clear the next cache.
+Classic and annotated session calls can share accepted source memos.
+
+This avoids predictions/reductions, not tree materialization: UTF-16 relocation
+and provenance conversion still walk reused trees. The stateless parser capture
+API remains fresh. `SessionSyntaxCaptureTests` compares warm and fresh annotated
+results through edits, Unicode, malformed transitions, reset, parser replacement,
+classic/annotated API interoperation and deterministic randomized campaigns.
